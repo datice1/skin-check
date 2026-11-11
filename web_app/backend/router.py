@@ -7,7 +7,7 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -90,7 +90,10 @@ async def process_image(
             return
 
         try:
-            pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
+            # Phones store portrait shots sideways + an EXIF orientation tag. The browser
+            # honours the tag, PIL does not, so without this every server-side image
+            # (and the heatmap) comes back rotated/mirrored relative to the photo shown.
+            pil_image = ImageOps.exif_transpose(Image.open(io.BytesIO(contents))).convert("RGB")
             rgb = np.array(pil_image)  # RGB, HxWx3
         except Exception as e:
             yield format_sse(json.dumps({"step": "error", "message": f"Image decode failed: {e}"}))
