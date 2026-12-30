@@ -4,6 +4,8 @@ Uses a stub backbone with DINOv2's token layout (CLS + registers + patch grid) s
 runs without pulling the real DINOv2 from torch.hub.
 """
 
+import threading
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -49,3 +51,37 @@ def test_gradcam_fused_follows_the_dino_branch():
 
     layers = list(model.cnn.features) + list(model.dino.blocks)
     assert not any(m._forward_hooks or m._forward_pre_hooks for m in layers)
+
+
+def test_gradcam_fused_is_isolated_from_concurrent_requests():
+    """Another thread's forward pass through the shared model, landing mid-heatmap,
+    must neither fail nor leak into this heatmap, and no .grad is left on the model."""
+    torch.manual_seed(0)
+    model = FusedMetaModel(StubDino(), TinyCNN(), VisionProj(), MetaMLP(), Classifier()).eval()
+    img, meta = torch.randn(1, 3, 112, 112), torch.zeros(1, META_DIM)
+    expected = gradcam_fused(model, img, meta, out_size=64)
+
+    errors = []
+
+    def other_request():
+        try:
+            with torch.no_grad():
+                model(torch.randn(1, 3, 112, 112), meta)
+        except Exception as exc:  # noqa: BLE001 - surfaced through the assert below
+            errors.append(exc)
+
+    def intrude(_module, _inp):  # fires while gradcam_fused's hooks are registered
+        if threading.current_thread() is threading.main_thread():
+            other = threading.Thread(target=other_request)
+            other.start()
+            other.join()
+
+    handle = model.dino.blocks[0].register_forward_pre_hook(intrude)
+    try:
+        cam = gradcam_fused(model, img, meta, out_size=64)
+    finally:
+        handle.remove()
+
+    assert not errors
+    np.testing.assert_allclose(cam, expected, atol=1e-6)
+    assert all(p.grad is None for p in model.parameters())

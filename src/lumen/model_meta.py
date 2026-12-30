@@ -12,6 +12,8 @@ deliberately avoids torchvision so it imports cleanly for architecture/checkpoin
 validation even where torchvision is absent.
 """
 
+import threading
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -263,10 +265,13 @@ def gradcam_fused(model, img_tensor, meta_tensor, out_size=448):
 
     model.eval()
     acts = []
+    # The model (and its DINO backbone) is shared across request threads: only record
+    # this thread's forward pass, and never touch another request's tensors.
+    owner = threading.get_ident()
 
     def keep(t):
-        t.retain_grad()
-        acts.append(t)
+        if threading.get_ident() == owner:
+            acts.append(t)
 
     hooks = [
         m.register_forward_hook(lambda _m, _inp, out: keep(out))
@@ -279,17 +284,18 @@ def gradcam_fused(model, img_tensor, meta_tensor, out_size=448):
     try:
         img = img_tensor.clone().requires_grad_(True)
         logits = model(img, meta_tensor, dino_grad=True)
-        model.zero_grad()
-        logits[:, 0].backward()
     finally:
         for h in hooks:
             h.remove()
+    # autograd.grad returns the gradients directly instead of writing .grad onto the
+    # shared model's parameters, as backward() would.
+    grads = torch.autograd.grad(logits[:, 0].sum(), acts)
 
     # CLS + register tokens lead the DINO sequence and have no image position.
     skip = 1 + model.dino.num_register_tokens
     cam = np.zeros((out_size, out_size), dtype=np.float32)
-    for t in acts:
-        a, g = t[0].detach(), t.grad[0]
+    for t, grad in zip(acts, grads):
+        a, g = t[0].detach(), grad[0]
         if a.dim() == 2:  # DINO tokens (N, C) -> (C, side, side)
             side = int((a.shape[0] - skip) ** 0.5)
             a, g = (v[skip:].T.reshape(-1, side, side) for v in (a, g))
