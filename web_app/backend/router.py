@@ -184,7 +184,7 @@ async def process_image(
             "metadata_used": meta_used,
         }))
 
-        # 5) Grad-CAM over the TinyCNN branch
+        # 5) Grad-CAM fused over every TinyCNN stage and DINOv2 block
         try:
             cam = gradcam_fused(model, img_tensor, meta_tensor, out_size=resize)
             heatmap = cv2.applyColorMap((cam * 255).astype(np.uint8), cv2.COLORMAP_JET)

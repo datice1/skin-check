@@ -37,7 +37,7 @@ class TinyCNN(nn.Module):
         super().__init__()
         # ReLUs are non-inplace (train.py used inplace=True): ReLU carries no
         # parameters, so this is identical for state_dict loading and output, and
-        # it lets Grad-CAM register a backward hook on the final activation.
+        # it keeps every stage's activation intact for Grad-CAM (gradcam_fused).
         self.features = nn.Sequential(
             nn.Conv2d(3, 32, 3, stride=2, padding=1),
             nn.BatchNorm2d(32), nn.ReLU(),
@@ -115,13 +115,10 @@ class FusedMetaModel(nn.Module):
         self.meta_mlp = meta_mlp
         self.classifier = classifier
 
-    @property
-    def gradcam_layer(self):
-        """Last feature-map layer of the trainable CNN branch (96ch, 14x14)."""
-        return self.cnn.features[-1]
-
-    def forward(self, img, meta):
-        with torch.no_grad():
+    def forward(self, img, meta, dino_grad=False):
+        # dino_grad lets Grad-CAM backpropagate through the frozen backbone's
+        # activations (its weights stay frozen either way).
+        with torch.set_grad_enabled(dino_grad):
             dino_feat = self.dino(img).float()
         cnn_feat = self.cnn(img)
         vision_emb = self.vision_proj(torch.cat([dino_feat, cnn_feat], dim=1))
@@ -254,41 +251,50 @@ def encode_metadata(age, sex, anatom_site, meta_cfg, device="cpu"):
 
 
 def gradcam_fused(model, img_tensor, meta_tensor, out_size=448):
-    """Grad-CAM over the TinyCNN branch of the fused model.
+    """Grad-CAM averaged over every layer of both vision branches.
 
-    Reflects the trainable CNN feature map only — DINO's contribution isn't captured.
+    One map per TinyCNN stage (5) and per DINOv2 block input (12, patch tokens laid
+    back out on their grid). Each is scaled to a peak of 1, upsampled and averaged, so
+    the heatmap covers the whole vision stack, fine detail from the early layers
+    included, rather than only TinyCNN's coarse last feature map.
     Returns a normalized [0, 1] heatmap of shape (out_size, out_size).
     """
     import cv2
 
     model.eval()
-    target_layer = model.gradcam_layer
-    activations, gradients = [], []
+    acts = []
 
-    def fwd_hook(_m, _inp, out):
-        activations.append(out)
+    def keep(t):
+        t.retain_grad()
+        acts.append(t)
 
-    def bwd_hook(_m, _gin, gout):
-        gradients.append(gout[0])
-
-    h1 = target_layer.register_forward_hook(fwd_hook)
-    h2 = target_layer.register_full_backward_hook(bwd_hook)
-
+    hooks = [
+        m.register_forward_hook(lambda _m, _inp, out: keep(out))
+        for m in model.cnn.features if isinstance(m, nn.ReLU)
+    ]
+    hooks += [
+        b.register_forward_pre_hook(lambda _m, inp: keep(inp[0]))
+        for b in model.dino.blocks
+    ]
     try:
         img = img_tensor.clone().requires_grad_(True)
-        logits = model(img, meta_tensor)
+        logits = model(img, meta_tensor, dino_grad=True)
         model.zero_grad()
         logits[:, 0].backward()
-
-        grads = gradients[0][0].detach().cpu().numpy()
-        acts = activations[0][0].detach().cpu().numpy()
     finally:
-        h1.remove()
-        h2.remove()
+        for h in hooks:
+            h.remove()
 
-    weights = np.mean(grads, axis=(1, 2))
-    cam = np.sum(weights[:, None, None] * acts, axis=0)
-    cam = np.maximum(cam, 0)
-    cam = cam - cam.min()
-    cam = cam / (cam.max() + 1e-8)
-    return cv2.resize(cam, (out_size, out_size))
+    # CLS + register tokens lead the DINO sequence and have no image position.
+    skip = 1 + model.dino.num_register_tokens
+    cam = np.zeros((out_size, out_size), dtype=np.float32)
+    for t in acts:
+        a, g = t[0].detach(), t.grad[0]
+        if a.dim() == 2:  # DINO tokens (N, C) -> (C, side, side)
+            side = int((a.shape[0] - skip) ** 0.5)
+            a, g = (v[skip:].T.reshape(-1, side, side) for v in (a, g))
+        weights = g.mean(dim=(1, 2), keepdim=True)
+        layer = torch.relu((weights * a).sum(0)).cpu().numpy()
+        layer = cv2.resize(layer, (out_size, out_size))
+        cam += layer / (layer.max() + 1e-8)
+    return cam / (cam.max() + 1e-8)
